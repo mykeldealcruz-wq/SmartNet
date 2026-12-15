@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+BUNDLED_DATA_DIR = BASE_DIR / "data"
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+DATA_DIR = (
+    Path("/tmp/smartnet_data")
+    if IS_SERVERLESS or not os.access(BASE_DIR, os.W_OK)
+    else BUNDLED_DATA_DIR
+)
 DB_PATH = DATA_DIR / "smartnet.db"
 
 ALLOWED_ACTIVITIES = (

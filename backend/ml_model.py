@@ -1,5 +1,6 @@
 import json
 import math
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -7,6 +8,7 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
@@ -14,10 +16,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
-from backend.database import ALLOWED_ACTIVITIES, DATA_DIR, save_model_metadata
+from backend.database import ALLOWED_ACTIVITIES, DATA_DIR, IS_SERVERLESS, save_model_metadata
 
 BASE_DIR = Path(__file__).resolve().parent
-ARTIFACTS_DIR = BASE_DIR / "artifacts"
+BUNDLED_ARTIFACTS_DIR = BASE_DIR / "artifacts"
+ARTIFACTS_DIR = (
+    Path("/tmp/smartnet_artifacts")
+    if IS_SERVERLESS or not os.access(BASE_DIR, os.W_OK)
+    else BUNDLED_ARTIFACTS_DIR
+)
 DATASET_PATH = DATA_DIR / "internet_usage_dataset.csv"
 MODEL_PATH = ARTIFACTS_DIR / "smartnet_rf_model.joblib"
 METRICS_PATH = ARTIFACTS_DIR / "model_metrics.json"
@@ -203,7 +210,7 @@ def train_and_save_model(force: bool = False) -> tuple[Pipeline, dict[str, Any]]
                     max_depth=14,
                     min_samples_leaf=3,
                     random_state=42,
-                    n_jobs=-1,
+                    n_jobs=1,
                 ),
             ),
         ]
@@ -264,6 +271,7 @@ def train_and_save_model(force: bool = False) -> tuple[Pipeline, dict[str, Any]]
 
     metrics = {
         "model_name": "RandomForestRegressor",
+        "sklearn_version": sklearn.__version__,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "dataset_size": int(len(df)),
         "train_size": int(len(X_train)),
@@ -275,8 +283,8 @@ def train_and_save_model(force: bool = False) -> tuple[Pipeline, dict[str, Any]]
         "r2_score": round(r2, 4),
         "feature_importances": feature_importance_list,
         "test_samples": test_samples,
-        "model_path": str(MODEL_PATH.relative_to(BASE_DIR.parent)),
-        "dataset_path": str(DATASET_PATH.relative_to(BASE_DIR.parent)),
+        "model_path": "backend/artifacts/smartnet_rf_model.joblib",
+        "dataset_path": "backend/data/internet_usage_dataset.csv",
     }
 
     joblib.dump(pipeline, MODEL_PATH)
@@ -294,13 +302,27 @@ def load_model_and_metrics() -> tuple[Pipeline, dict[str, Any]]:
     if _cached_model is not None and _cached_metrics is not None:
         return _cached_model, _cached_metrics
 
-    if not MODEL_PATH.exists() or not METRICS_PATH.exists():
-        return train_and_save_model(force=True)
+    candidate_pairs = [
+        (MODEL_PATH, METRICS_PATH),
+        (
+            BUNDLED_ARTIFACTS_DIR / "smartnet_rf_model.joblib",
+            BUNDLED_ARTIFACTS_DIR / "model_metrics.json",
+        ),
+    ]
 
-    _cached_model = joblib.load(MODEL_PATH)
-    _cached_metrics = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
-    save_model_metadata(_cached_metrics)
-    return _cached_model, _cached_metrics
+    for m_path, met_path in candidate_pairs:
+        if m_path.exists() and met_path.exists():
+            try:
+                loaded_metrics = json.loads(met_path.read_text(encoding="utf-8"))
+                if loaded_metrics.get("sklearn_version") == sklearn.__version__:
+                    _cached_model = joblib.load(m_path)
+                    _cached_metrics = loaded_metrics
+                    save_model_metadata(_cached_metrics)
+                    return _cached_model, _cached_metrics
+            except Exception:
+                continue
+
+    return train_and_save_model(force=True)
 
 
 def predict_usage_horizon(records: list[dict[str, Any]], horizon_days: int) -> dict[str, Any]:

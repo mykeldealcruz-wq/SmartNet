@@ -22,10 +22,20 @@ from backend.ml_model import load_model_and_metrics, predict_usage_horizon
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 
+_bootstrapped = False
+
+
+def ensure_initialized() -> None:
+    global _bootstrapped
+    if not _bootstrapped:
+        init_db()
+        load_model_and_metrics()
+        _bootstrapped = True
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
-    load_model_and_metrics()
+    ensure_initialized()
     yield
 
 
@@ -33,8 +43,15 @@ app = FastAPI(
     title="SMARTNET API",
     description="Internet Data Usage Tracker and Random Forest Prediction System",
     version="1.0.0",
+    redirect_slashes=False,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def bootstrap_middleware(request, call_next):
+    ensure_initialized()
+    return await call_next(request)
 
 app.add_middleware(
     CORSMiddleware,

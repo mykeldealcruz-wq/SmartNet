@@ -5,7 +5,8 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.py": {
-      "includeFiles": "backend/**"
+      "includeFiles": "{backend/*.py,backend/artifacts/model_metrics.json,backend/artifacts/smartnet_rf_trees.json.gz}",
+      "excludeFiles": "{backend/artifacts/*.joblib,backend/data/**,node_modules/**,dist/**}"
     }
   },
   "rewrites": [

@@ -4,8 +4,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
+COPY requirements.txt requirements-ml.txt ./
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt -r requirements-ml.txt
 
 COPY package.json ./
 RUN npm install

@@ -13,8 +13,9 @@ SMARTNET is a full-stack web application for tracking daily internet consumption
 
 ### 1. Install Python Dependencies
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-ml.txt
 ```
+*(Vercel deployments automatically use the lightweight `requirements.txt` + pre-trained Random Forest tree artifact `backend/artifacts/smartnet_rf_trees.json.gz` so the serverless function stays well under 250 MB.)*
 
 ### 2. Install Node.js Dependencies
 ```bash

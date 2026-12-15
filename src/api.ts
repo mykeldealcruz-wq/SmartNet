@@ -35,6 +35,8 @@ function parseFastApiError(data: unknown, fallback: string): string {
   return fallback;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -48,7 +50,7 @@ async function apiRequest<T>(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(path, {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
     ...options,
     headers,
   });

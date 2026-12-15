@@ -9,15 +9,7 @@ SMARTNET is a full-stack web application for tracking daily internet consumption
 - **Machine Learning**: Pandas, NumPy, Scikit-learn (`RandomForestRegressor`), Joblib
 - **Database**: SQLite (`backend/data/smartnet.db`)
 
-## Project Structure
-
-- `backend/main.py` — FastAPI REST API (Authentication, Usage CRUD, Dashboard, Weekly/Monthly Forecasts, Model Evaluation)
-- `backend/database.py` — SQLite schema, scrypt password hashing, parameterized queries, and session verification
-- `backend/ml_model.py` — Generates 5,400 training/testing records (`backend/data/internet_usage_dataset.csv`), splits 80% train / 20% test, trains & evaluates `RandomForestRegressor`, saves `backend/artifacts/smartnet_rf_model.joblib`, and generates predictions
-- `src/` — React + TypeScript frontend (`App.tsx`, `api.ts`, `types.ts`, `components/`)
-- `server.ts` — Express + Vite dev/prod server bridging `/api/*` to FastAPI on port 8000
-
-## Installation & Running Instructions
+## Local Installation & Running
 
 ### 1. Install Python Dependencies
 ```bash
@@ -35,15 +27,19 @@ npm run dev
 ```
 This starts the FastAPI backend on port `8001` and serves the React application on port `3000`.
 
-### 4. Run Backend & Frontend Separately (Optional)
-Terminal 1 (FastAPI Backend):
-```bash
-uvicorn backend.main:app --host 127.0.0.1 --port 8001 --reload
-```
-Terminal 2 (React Frontend):
-```bash
-npx vite --port 3000 --host 0.0.0.0
-```
+## Deploying Anywhere (All Web Hosting Platforms)
+
+1. **Vercel**: Configured via `vercel.json` + `api/index.py` (routes `/api/*` to FastAPI and all frontend routes to Vite `dist/`).
+2. **Render / Railway / Fly.io / VPS (Python + Built Frontend)**:
+   ```bash
+   pip install -r requirements.txt
+   npm install && npm run build
+   uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+   ```
+   FastAPI automatically serves the compiled `dist/` frontend and `/api/*` endpoints from a single server.
+3. **Docker / Cloud Run**: Use the included `Dockerfile` (`docker build -t smartnet . && docker run -p 3000:3000 smartnet`).
+4. **Split Frontend + Backend Hosting** (e.g., Netlify/GitHub Pages frontend + Render backend):
+   Set `VITE_API_BASE_URL` on the frontend build and `ALLOWED_ORIGINS` on the backend.
 
 ## Demo Credentials
 - **Email**: `demo@smartnet.app`

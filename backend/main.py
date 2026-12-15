@@ -1,11 +1,14 @@
+import os
 import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from backend.database import (
@@ -58,12 +61,32 @@ async def bootstrap_middleware(request, call_next):
     ensure_initialized()
     return await call_next(request)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+def _build_allowed_origins() -> list[str]:
+    origins = {
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-    ],
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    }
+    for env_key in ("APP_URL", "VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        val = os.environ.get(env_key, "").strip()
+        if val and not val.startswith("MY_"):
+            if not val.startswith("http://") and not val.startswith("https://"):
+                val = f"https://{val}"
+            origins.add(val.rstrip("/"))
+
+    extra = os.environ.get("ALLOWED_ORIGINS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned.startswith("http://") or cleaned.startswith("https://"):
+            origins.add(cleaned)
+
+    return sorted(origins)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_build_allowed_origins(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
@@ -562,3 +585,30 @@ def get_monthly_prediction(auth=Depends(get_current_user)):
 def get_model_evaluation():
     _, metrics = load_model_and_metrics()
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Standalone SPA Static Serving (for Python-only hosts like Render/Railway)
+# ---------------------------------------------------------------------------
+
+DIST_DIR = (Path(__file__).resolve().parent.parent / "dist").resolve()
+
+
+@app.get("/{full_path:path}")
+def serve_spa_or_static(full_path: str):
+    if full_path.startswith("api/") or full_path == "api":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+    if not DIST_DIR.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Frontend build not found")
+
+    if full_path:
+        candidate = (DIST_DIR / full_path).resolve()
+        if str(candidate).startswith(str(DIST_DIR) + os.sep) and candidate.is_file():
+            return FileResponse(candidate)
+
+    index_file = DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Frontend index not found")
+

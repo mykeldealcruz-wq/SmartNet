@@ -201,11 +201,20 @@ export default function App() {
 
   async function handleDeleteRecord(id: number) {
     if (!token) return;
-    await api.deleteRecord(token, id);
-    await Promise.all([
-      refreshRecords(token, searchQuery, activityFilter),
-      refreshAnalyticsAndPredictions(token),
-    ]);
+    try {
+      await api.deleteRecord(token, id);
+      await Promise.all([
+        refreshRecords(token, searchQuery, activityFilter),
+        refreshAnalyticsAndPredictions(token),
+      ]);
+    } catch (err) {
+      if (!handleSessionError(err)) {
+        setGlobalError(
+          err instanceof Error ? err.message : 'Unable to delete usage record.',
+        );
+      }
+      throw err;
+    }
   }
 
   function openAddModal() {

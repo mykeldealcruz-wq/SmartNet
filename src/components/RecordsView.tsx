@@ -97,6 +97,8 @@ export function RecordsView({
     try {
       await onDeleteRecord(id);
       setConfirmDeleteId(null);
+    } catch {
+      setConfirmDeleteId(null);
     } finally {
       setDeletingId(null);
     }

@@ -1,4 +1,5 @@
 import re
+import threading
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from typing import Literal, Optional
@@ -23,14 +24,18 @@ EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 
 _bootstrapped = False
+_bootstrap_lock = threading.Lock()
 
 
 def ensure_initialized() -> None:
     global _bootstrapped
-    if not _bootstrapped:
-        init_db()
-        load_model_and_metrics()
-        _bootstrapped = True
+    if _bootstrapped:
+        return
+    with _bootstrap_lock:
+        if not _bootstrapped:
+            init_db()
+            load_model_and_metrics()
+            _bootstrapped = True
 
 
 @asynccontextmanager

@@ -56,14 +56,19 @@ async function apiRequest<T>(
   let payload: unknown = null;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    payload = await response.json();
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
   }
 
   if (!response.ok) {
-    throw new ApiError(
-      parseFastApiError(payload, `Request failed with status ${response.status}`),
-      response.status,
-    );
+    const fallbackMsg =
+      response.status === 404
+        ? 'API endpoint not found (404). Make sure the FastAPI backend is deployed and running.'
+        : `Request failed with status ${response.status}`;
+    throw new ApiError(parseFastApiError(payload, fallbackMsg), response.status);
   }
 
   return payload as T;

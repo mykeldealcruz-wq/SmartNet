@@ -1,7 +1,7 @@
 {
   "model_name": "RandomForestRegressor",
   "sklearn_version": "1.9.1",
-  "trained_at": "2026-12-15T07:50:09.151880+00:00",
+  "trained_at": "2026-12-15T07:55:54.958875+00:00",
   "dataset_size": 5400,
   "train_size": 4320,
   "test_size": 1080,

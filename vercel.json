@@ -11,15 +11,15 @@
   },
   "rewrites": [
     {
-      "source": "/api/?",
-      "destination": "/api/index.py?__vercel_path=health"
+      "source": "/api",
+      "destination": "/api/index?__vercel_path=health"
     },
     {
-      "source": "/api/((?!index\\.py$|index$).*)",
-      "destination": "/api/index.py?__vercel_path=$1"
+      "source": "/api/:path((?!index).*)",
+      "destination": "/api/index?__vercel_path=:path"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api).*)",
       "destination": "/index.html"
     }
   ]

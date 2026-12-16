@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.database import (
     ALLOWED_ACTIVITIES,
+    IS_SERVERLESS,
     create_session,
     delete_session,
     get_connection,
@@ -163,6 +164,10 @@ class UsageRecordPayload(BaseModel):
         return v.strip()
 
 
+class SyncRecordsPayload(BaseModel):
+    records: list[UsageRecordPayload] = Field(default_factory=list, max_length=1000)
+
+
 # ---------------------------------------------------------------------------
 # Auth Dependency
 # ---------------------------------------------------------------------------
@@ -220,7 +225,7 @@ def _fetch_user_records(user_id: int) -> list[dict]:
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "service": "SMARTNET FastAPI"}
+    return {"status": "ok", "service": "SMARTNET FastAPI", "serverless": IS_SERVERLESS}
 
 
 # ---------------------------------------------------------------------------
@@ -252,15 +257,16 @@ def register(payload: RegisterRequest):
         )
         conn.commit()
         user_id = int(cursor.lastrowid)
-        token = create_session(user_id)
+        user_obj = {
+            "id": user_id,
+            "full_name": payload.full_name,
+            "email": payload.email,
+            "created_at": now_iso,
+        }
+        token = create_session(user_id, user_obj)
         return {
             "token": token,
-            "user": {
-                "id": user_id,
-                "full_name": payload.full_name,
-                "email": payload.email,
-                "created_at": now_iso,
-            },
+            "user": user_obj,
         }
     finally:
         conn.close()
@@ -284,15 +290,16 @@ def login(payload: LoginRequest):
                 detail="Invalid email or password.",
             )
 
-        token = create_session(int(row["id"]))
+        user_obj = {
+            "id": row["id"],
+            "full_name": row["full_name"],
+            "email": row["email"],
+            "created_at": row["created_at"],
+        }
+        token = create_session(int(row["id"]), user_obj)
         return {
             "token": token,
-            "user": {
-                "id": row["id"],
-                "full_name": row["full_name"],
-                "email": row["email"],
-                "created_at": row["created_at"],
-            },
+            "user": user_obj,
         }
     finally:
         conn.close()
@@ -452,6 +459,46 @@ def delete_record(record_id: int, auth=Depends(get_current_user)):
                 detail="Usage record not found.",
             )
         return {"deleted_id": record_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/records/sync")
+def sync_records(
+    payload: SyncRecordsPayload,
+    auth=Depends(get_current_user),
+):
+    user_id = int(auth["user"]["id"])
+    conn = get_connection()
+    try:
+        existing_count = conn.execute(
+            "SELECT COUNT(*) FROM usage_records WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        if existing_count > 0 or not payload.records:
+            return {"synced": 0, "total_records": int(existing_count)}
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for rec in payload.records:
+            conn.execute(
+                """
+                INSERT INTO usage_records
+                    (user_id, date, data_usage_gb, hours_online, activity, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    rec.date,
+                    round(rec.data_usage_gb, 2),
+                    round(rec.hours_online, 2),
+                    rec.activity,
+                    rec.notes,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        conn.commit()
+        return {"synced": len(payload.records), "total_records": len(payload.records)}
     finally:
         conn.close()
 

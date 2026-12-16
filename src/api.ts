@@ -1,3 +1,12 @@
+import {
+  getCachedRecordsForUser,
+  loadModelMetricsLocal,
+  loadPersistedSession,
+  localEngine,
+  rememberLocalCredential,
+  setCachedRecordsForUser,
+  verifyLocalCredential,
+} from './localEngine';
 import type {
   AuthResponse,
   DashboardData,
@@ -37,6 +46,32 @@ function parseFastApiError(data: unknown, fallback: string): string {
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
+let backendUnavailable = false;
+let backendServerless: boolean | null = null;
+
+function isUnreachableError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 404 || err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  return err instanceof TypeError;
+}
+
+async function checkServerlessMode(): Promise<boolean> {
+  if (backendServerless !== null) return backendServerless;
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/health`);
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+      const data = (await res.json()) as { serverless?: boolean };
+      backendServerless = Boolean(data.serverless);
+      return backendServerless;
+    }
+  } catch {
+    // Ignore
+  }
+  backendServerless = false;
+  return false;
+}
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -66,111 +101,283 @@ async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    const fallbackMsg =
-      response.status === 404
-        ? 'API endpoint not found (404). Make sure the FastAPI backend is deployed and running.'
-        : `Request failed with status ${response.status}`;
+    const fallbackMsg = `Request failed with status ${response.status}`;
     throw new ApiError(parseFastApiError(payload, fallbackMsg), response.status);
   }
 
   return payload as T;
 }
 
+async function withFallback<T>(
+  remoteFn: () => Promise<T>,
+  localFn: () => Promise<T> | T,
+  token?: string | null,
+): Promise<T> {
+  if (backendUnavailable || (token && token.startsWith('local.'))) {
+    return localFn();
+  }
+  try {
+    return await remoteFn();
+  } catch (err) {
+    if (isUnreachableError(err)) {
+      backendUnavailable = true;
+      return localFn();
+    }
+    throw err;
+  }
+}
+
+async function syncServerlessRecordsIfNeeded(
+  token: string,
+  email: string,
+): Promise<void> {
+  if (token.startsWith('local.') || backendUnavailable) return;
+  const cached = getCachedRecordsForUser(email);
+  if (cached.length === 0) return;
+  try {
+    await apiRequest(
+      '/api/records/sync',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          records: cached.map((r) => ({
+            date: r.date,
+            data_usage_gb: r.data_usage_gb,
+            hours_online: r.hours_online,
+            activity: r.activity,
+            notes: r.notes,
+          })),
+        }),
+      },
+      token,
+    );
+  } catch {
+    // Non-critical if backend already has records or is offline
+  }
+}
+
 export const api = {
-  register(full_name: string, email: string, password: string): Promise<AuthResponse> {
-    return apiRequest<AuthResponse>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify({ full_name, email, password }),
-    });
+  async register(
+    full_name: string,
+    email: string,
+    password: string,
+  ): Promise<AuthResponse> {
+    if (backendUnavailable) {
+      return localEngine.register(full_name, email, password);
+    }
+    try {
+      const res = await apiRequest<AuthResponse>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({ full_name, email, password }),
+      });
+      await rememberLocalCredential(res.user, password);
+      return res;
+    } catch (err) {
+      if (isUnreachableError(err)) {
+        backendUnavailable = true;
+        return localEngine.register(full_name, email, password);
+      }
+      throw err;
+    }
   },
 
-  login(email: string, password: string): Promise<AuthResponse> {
-    return apiRequest<AuthResponse>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    });
+  async login(email: string, password: string): Promise<AuthResponse> {
+    if (backendUnavailable) {
+      return localEngine.login(email, password);
+    }
+    try {
+      const res = await apiRequest<AuthResponse>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      await rememberLocalCredential(res.user, password);
+      await syncServerlessRecordsIfNeeded(res.token, res.user.email);
+      return res;
+    } catch (err) {
+      if (isUnreachableError(err)) {
+        backendUnavailable = true;
+        return localEngine.login(email, password);
+      }
+      // On serverless (/tmp SQLite), recover account if cold start wiped /tmp DB
+      if (err instanceof ApiError && err.status === 401) {
+        const isServerless = await checkServerlessMode();
+        if (isServerless) {
+          const verifiedLocal = await verifyLocalCredential(email, password);
+          if (verifiedLocal) {
+            try {
+              const recreated = await apiRequest<AuthResponse>('/api/auth/register', {
+                method: 'POST',
+                body: JSON.stringify({
+                  full_name: verifiedLocal.full_name,
+                  email: verifiedLocal.email,
+                  password,
+                }),
+              });
+              await syncServerlessRecordsIfNeeded(
+                recreated.token,
+                recreated.user.email,
+              );
+              return recreated;
+            } catch {
+              // Fall through to real error if re-registration fails
+            }
+          }
+        }
+      }
+      throw err;
+    }
   },
 
-  logout(token: string): Promise<{ message: string }> {
-    return apiRequest<{ message: string }>(
-      '/api/auth/logout',
-      { method: 'POST' },
+  async logout(token: string): Promise<{ message: string }> {
+    if (backendUnavailable || token.startsWith('local.')) {
+      return { message: 'Logged out securely.' };
+    }
+    try {
+      return await apiRequest<{ message: string }>(
+        '/api/auth/logout',
+        { method: 'POST' },
+        token,
+      );
+    } catch {
+      return { message: 'Logged out securely.' };
+    }
+  },
+
+  async getMe(token: string): Promise<{ user: User }> {
+    return withFallback(
+      () => apiRequest<{ user: User }>('/api/auth/me', {}, token),
+      () => localEngine.getMe(token),
       token,
     );
   },
 
-  getMe(token: string): Promise<{ user: User }> {
-    return apiRequest<{ user: User }>('/api/auth/me', {}, token);
+  async getDashboard(token: string): Promise<DashboardData> {
+    return withFallback(
+      async () => {
+        const dash = await apiRequest<DashboardData>('/api/dashboard', {}, token);
+        const session = loadPersistedSession();
+        if (
+          session &&
+          dash.summary.total_records === 0 &&
+          session.user.email !== 'demo@smartnet.app' &&
+          getCachedRecordsForUser(session.user.email).length > 0
+        ) {
+          const isServerless = await checkServerlessMode();
+          if (isServerless) {
+            await syncServerlessRecordsIfNeeded(token, session.user.email);
+            return apiRequest<DashboardData>('/api/dashboard', {}, token);
+          }
+        }
+        return dash;
+      },
+      () => localEngine.getDashboard(token),
+      token,
+    );
   },
 
-  getDashboard(token: string): Promise<DashboardData> {
-    return apiRequest<DashboardData>('/api/dashboard', {}, token);
-  },
-
-  getRecords(
+  async getRecords(
     token: string,
     search = '',
     activity = 'All',
   ): Promise<{ records: UsageRecord[] }> {
-    const params = new URLSearchParams();
-    if (search.trim()) params.set('search', search.trim());
-    if (activity && activity !== 'All') params.set('activity', activity);
-    const qs = params.toString();
-    return apiRequest<{ records: UsageRecord[] }>(
-      `/api/records${qs ? `?${qs}` : ''}`,
-      {},
+    return withFallback(
+      async () => {
+        const params = new URLSearchParams();
+        if (search.trim()) params.set('search', search.trim());
+        if (activity && activity !== 'All') params.set('activity', activity);
+        const qs = params.toString();
+        const res = await apiRequest<{ records: UsageRecord[] }>(
+          `/api/records${qs ? `?${qs}` : ''}`,
+          {},
+          token,
+        );
+        if (!search.trim() && activity === 'All') {
+          const session = loadPersistedSession();
+          if (session?.user?.email) {
+            setCachedRecordsForUser(session.user.email, res.records);
+          }
+        }
+        return res;
+      },
+      () => localEngine.getRecords(token, search, activity),
       token,
     );
   },
 
-  createRecord(
+  async createRecord(
     token: string,
     payload: UsageRecordInput,
   ): Promise<{ record: UsageRecord }> {
-    return apiRequest<{ record: UsageRecord }>(
-      '/api/records',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+    return withFallback(
+      () =>
+        apiRequest<{ record: UsageRecord }>(
+          '/api/records',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          },
+          token,
+        ),
+      () => localEngine.createRecord(token, payload),
       token,
     );
   },
 
-  updateRecord(
+  async updateRecord(
     token: string,
     id: number,
     payload: UsageRecordInput,
   ): Promise<{ record: UsageRecord }> {
-    return apiRequest<{ record: UsageRecord }>(
-      `/api/records/${id}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
+    return withFallback(
+      () =>
+        apiRequest<{ record: UsageRecord }>(
+          `/api/records/${id}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          },
+          token,
+        ),
+      () => localEngine.updateRecord(token, id, payload),
       token,
     );
   },
 
-  deleteRecord(token: string, id: number): Promise<{ deleted_id: number }> {
-    return apiRequest<{ deleted_id: number }>(
-      `/api/records/${id}`,
-      {
-        method: 'DELETE',
-      },
+  async deleteRecord(token: string, id: number): Promise<{ deleted_id: number }> {
+    return withFallback(
+      () =>
+        apiRequest<{ deleted_id: number }>(
+          `/api/records/${id}`,
+          {
+            method: 'DELETE',
+          },
+          token,
+        ),
+      () => localEngine.deleteRecord(token, id),
       token,
     );
   },
 
-  getWeeklyPrediction(token: string): Promise<WeeklyPredictionData> {
-    return apiRequest<WeeklyPredictionData>('/api/predictions/weekly', {}, token);
+  async getWeeklyPrediction(token: string): Promise<WeeklyPredictionData> {
+    return withFallback(
+      () => apiRequest<WeeklyPredictionData>('/api/predictions/weekly', {}, token),
+      () => localEngine.getWeeklyPrediction(token),
+      token,
+    );
   },
 
-  getMonthlyPrediction(token: string): Promise<MonthlyPredictionData> {
-    return apiRequest<MonthlyPredictionData>('/api/predictions/monthly', {}, token);
+  async getMonthlyPrediction(token: string): Promise<MonthlyPredictionData> {
+    return withFallback(
+      () => apiRequest<MonthlyPredictionData>('/api/predictions/monthly', {}, token),
+      () => localEngine.getMonthlyPrediction(token),
+      token,
+    );
   },
 
-  getModelEvaluation(): Promise<ModelEvaluationData> {
-    return apiRequest<ModelEvaluationData>('/api/model/evaluation');
+  async getModelEvaluation(): Promise<ModelEvaluationData> {
+    return withFallback(
+      () => apiRequest<ModelEvaluationData>('/api/model/evaluation'),
+      () => loadModelMetricsLocal(),
+    );
   },
 };

@@ -19,6 +19,11 @@ import { MonthlyPredictionView } from './components/MonthlyPredictionView';
 import { RecordsView } from './components/RecordsView';
 import { UsageFormModal } from './components/UsageFormModal';
 import { WeeklyPredictionView } from './components/WeeklyPredictionView';
+import {
+  clearPersistedSession,
+  loadPersistedSession,
+  savePersistedSession,
+} from './localEngine';
 import type {
   ActiveTab,
   AuthResponse,
@@ -65,6 +70,7 @@ const PAGE_TITLES: Record<ActiveTab, { title: string; subtitle: string }> = {
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -84,8 +90,36 @@ export default function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<UsageRecord | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    async function restoreSession() {
+      const saved = loadPersistedSession();
+      if (!saved) {
+        if (active) setCheckingSession(false);
+        return;
+      }
+      try {
+        const res = await api.getMe(saved.token);
+        if (!active) return;
+        const refreshed: AuthResponse = { token: saved.token, user: res.user };
+        savePersistedSession(refreshed);
+        setToken(refreshed.token);
+        setUser(refreshed.user);
+      } catch {
+        clearPersistedSession();
+      } finally {
+        if (active) setCheckingSession(false);
+      }
+    }
+    restoreSession();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleSessionError = useCallback((err: unknown) => {
     if (err instanceof ApiError && err.status === 401) {
+      clearPersistedSession();
       setToken(null);
       setUser(null);
       setDashboardData(null);
@@ -158,6 +192,7 @@ export default function App() {
   }, [token, searchQuery, activityFilter, refreshRecords]);
 
   function handleAuthenticated(auth: AuthResponse) {
+    savePersistedSession(auth);
     setToken(auth.token);
     setUser(auth.user);
     setActiveTab('dashboard');
@@ -174,6 +209,7 @@ export default function App() {
         // Clear local session state even if server token already expired
       }
     }
+    clearPersistedSession();
     setToken(null);
     setUser(null);
     setDashboardData(null);
@@ -230,6 +266,17 @@ export default function App() {
   function selectTab(tab: ActiveTab) {
     setActiveTab(tab);
     setMobileNavOpen(false);
+  }
+
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <div className="h-8 w-8 animate-spin rounded-full border-3 border-blue-600 border-t-transparent" />
+          <p className="text-sm font-medium text-slate-600">Loading SMARTNET...</p>
+        </div>
+      </div>
+    );
   }
 
   if (!token || !user) {

@@ -29,6 +29,10 @@ class VercelPathFixASGI:
                 else:
                     filtered_pairs.append((k, v))
 
+            headers_map = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
             current_path = scope.get("path", "")
             if vercel_path is not None:
                 normalized = "/api/" + vercel_path.lstrip("/")
@@ -36,15 +40,25 @@ class VercelPathFixASGI:
                 scope["path"] = normalized
                 scope["raw_path"] = normalized.encode("utf-8")
                 scope["query_string"] = urlencode(filtered_pairs).encode("latin-1")
+            elif current_path in ("/api", "/api/", "/api/index", "/api/index.py", "/index", "/index.py", ""):
+                original_url = (
+                    headers_map.get("x-vercel-original-url")
+                    or headers_map.get("x-invoke-path")
+                    or ""
+                )
+                orig_path = original_url.split("?", 1)[0]
+                if orig_path.startswith("/api/") and orig_path not in ("/api/index", "/api/index.py"):
+                    fixed = orig_path
+                else:
+                    fixed = "/api/health"
+                scope = dict(scope)
+                scope["path"] = fixed
+                scope["raw_path"] = fixed.encode("utf-8")
             elif current_path and not current_path.startswith("/api/"):
-                if current_path in ("/index", "/index.py"):
-                    scope = dict(scope)
-                    scope["path"] = "/api/health"
-                elif current_path != "/api":
-                    fixed = "/api/" + current_path.lstrip("/")
-                    scope = dict(scope)
-                    scope["path"] = fixed
-                    scope["raw_path"] = fixed.encode("utf-8")
+                fixed = "/api/" + current_path.lstrip("/")
+                scope = dict(scope)
+                scope["path"] = fixed
+                scope["raw_path"] = fixed.encode("utf-8")
 
         await self.asgi_app(scope, receive, send)
 

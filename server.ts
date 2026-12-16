@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,13 +39,21 @@ async function isFastApiHealthy(): Promise<boolean> {
   });
 }
 
+function resolvePythonExecutable(): string {
+  const venvPython = path.resolve(__dirname, '.venv', 'bin', 'python3');
+  if (fs.existsSync(venvPython)) {
+    return venvPython;
+  }
+  return 'python3';
+}
+
 async function ensureFastApiRunning(): Promise<void> {
   if (await isFastApiHealthy()) {
     return;
   }
 
   pythonProc = spawn(
-    'python3',
+    resolvePythonExecutable(),
     [
       '-m',
       'uvicorn',

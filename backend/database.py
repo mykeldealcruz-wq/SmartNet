@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -17,6 +18,21 @@ DATA_DIR = (
     else BUNDLED_DATA_DIR
 )
 DB_PATH = DATA_DIR / "smartnet.db"
+
+
+def _get_signing_key() -> bytes:
+    configured = os.environ.get("SMARTNET_SECRET_KEY", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    seed = "|".join(
+        [
+            os.environ.get("VERCEL_PROJECT_ID", ""),
+            os.environ.get("VERCEL_ORG_ID", ""),
+            os.environ.get("APP_URL", ""),
+            "smartnet-session-key-v1",
+        ]
+    )
+    return hashlib.sha256(seed.encode("utf-8")).digest()
 
 ALLOWED_ACTIVITIES = (
     "YouTube",
@@ -87,6 +103,11 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                token_hash TEXT PRIMARY KEY,
+                revoked_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS usage_records (
@@ -175,15 +196,76 @@ def _seed_demo_account(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def create_session(user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def _sign_token_payload(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    encoded = _b64url_encode(raw)
+    sig = hmac.new(_get_signing_key(), encoded.encode("ascii"), hashlib.sha256).digest()
+    return f"sn1.{encoded}.{_b64url_encode(sig)}"
+
+
+def _verify_signed_token(token: str) -> Optional[dict[str, Any]]:
+    if not token.startswith("sn1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, encoded, sig_b64 = parts
+    try:
+        expected_sig = hmac.new(
+            _get_signing_key(), encoded.encode("ascii"), hashlib.sha256
+        ).digest()
+        provided_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            return None
+        payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(datetime.now(timezone.utc).timestamp()):
+            return None
+        if not payload.get("email"):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def create_session(user_id: int, user_info: Optional[dict[str, Any]] = None) -> str:
     now = datetime.now(timezone.utc)
     expires = now + timedelta(days=7)
     conn = get_connection()
     try:
+        if user_info is None:
+            row = conn.execute(
+                "SELECT id, full_name, email, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if row is not None:
+                user_info = dict(row)
+
+        if user_info is not None:
+            token = _sign_token_payload(
+                {
+                    "uid": int(user_info["id"]),
+                    "full_name": str(user_info["full_name"]),
+                    "email": str(user_info["email"]),
+                    "created_at": str(user_info["created_at"]),
+                    "exp": int(expires.timestamp()),
+                    "jti": secrets.token_hex(12),
+                }
+            )
+        else:
+            token = secrets.token_urlsafe(32)
+
         conn.execute(
             """
-            INSERT INTO sessions (token, user_id, created_at, expires_at)
+            INSERT OR REPLACE INTO sessions (token, user_id, created_at, expires_at)
             VALUES (?, ?, ?, ?)
             """,
             (token, user_id, now.isoformat(), expires.isoformat()),
@@ -199,6 +281,46 @@ def get_user_by_token(token: str) -> Optional[dict[str, Any]]:
         return None
     conn = get_connection()
     try:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        revoked = conn.execute(
+            "SELECT 1 FROM revoked_tokens WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        if revoked is not None:
+            return None
+
+        signed_payload = _verify_signed_token(token)
+        if signed_payload is not None:
+            email = str(signed_payload["email"]).strip().lower()
+            row = conn.execute(
+                "SELECT id, full_name, email, created_at FROM users WHERE email = ?",
+                (email,),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+
+            # On serverless cold starts (/tmp reset), restore user record from verified token
+            created_at = str(
+                signed_payload.get("created_at")
+                or datetime.now(timezone.utc).isoformat()
+            )
+            full_name = str(signed_payload.get("full_name") or email.split("@")[0])
+            cursor = conn.execute(
+                """
+                INSERT INTO users (full_name, email, password_hash, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (full_name, email, hash_password(secrets.token_hex(24)), created_at),
+            )
+            conn.commit()
+            restored_id = int(cursor.lastrowid)
+            return {
+                "id": restored_id,
+                "full_name": full_name,
+                "email": email,
+                "created_at": created_at,
+            }
+
         row = conn.execute(
             """
             SELECT u.id, u.full_name, u.email, u.created_at, s.expires_at
@@ -228,8 +350,15 @@ def get_user_by_token(token: str) -> Optional[dict[str, Any]]:
 
 
 def delete_session(token: str) -> None:
+    if not token:
+        return
     conn = get_connection()
     try:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        conn.execute(
+            "INSERT OR REPLACE INTO revoked_tokens (token_hash, revoked_at) VALUES (?, ?)",
+            (token_hash, datetime.now(timezone.utc).isoformat()),
+        )
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
         conn.commit()
     finally:

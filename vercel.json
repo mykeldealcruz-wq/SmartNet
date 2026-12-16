@@ -6,13 +6,17 @@
   "functions": {
     "api/index.py": {
       "includeFiles": "{backend/*.py,backend/artifacts/model_metrics.json,backend/artifacts/smartnet_rf_trees.json.gz}",
-      "excludeFiles": "{backend/artifacts/*.joblib,backend/data/**,node_modules/**,dist/**}"
+      "excludeFiles": "{backend/artifacts/*.joblib,backend/data/**,node_modules/**,dist/**,public/**,src/**}"
     }
   },
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index?__vercel_path=$1"
+      "source": "/api/?",
+      "destination": "/api/index.py?__vercel_path=health"
+    },
+    {
+      "source": "/api/((?!index\\.py$|index$).*)",
+      "destination": "/api/index.py?__vercel_path=$1"
     },
     {
       "source": "/((?!api/).*)",
